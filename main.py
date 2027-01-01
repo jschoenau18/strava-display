@@ -1,10 +1,13 @@
-import stravalib
 from dotenv import load_dotenv
 import os
 import time
-from backend.api_reader import api_setup, refresh_api_access, get_dashboard_data
+from backend.api_reader import api_setup, create_client, refresh_api_access, get_dashboard_data
 from backend.version import get_release_label
 from display.display import render_dashboard, TOTAL_PAGES
+
+# Vor Ablauf erneuern: Läuft das Token erst während des Laufs ab, erneuert
+# stravalib es intern und ein neues Refresh-Token landet nie in der .env.
+TOKEN_REFRESH_MARGIN_S = 600
 
 OUTPUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
 
@@ -26,22 +29,23 @@ if __name__ == "__main__":
 
         print(f"❌ Kein Konto verbunden. Beginne Setup...")
         api_setup(dotenv_path)
-        load_dotenv(dotenv_path=dotenv_path)
+        load_dotenv(dotenv_path=dotenv_path, override=True)
 
     expires_at = os.getenv("STRAVA_EXPIRES_AT")
-    if expires_at and int(time.time()) > int(expires_at):
+    if expires_at and int(time.time()) > int(expires_at) - TOKEN_REFRESH_MARGIN_S:
 
         print("❌ Access Token expired! Refreshe...")
         refresh_api_access(dotenv_path)
-        load_dotenv(dotenv_path=dotenv_path)
+        # Ohne override blieben die alten Tokens in os.environ aktiv.
+        load_dotenv(dotenv_path=dotenv_path, override=True)
 
     else:
 
         print("✅ Token gültig!")
 
-    client = stravalib.Client(access_token = str(os.getenv("STRAVA_ACCESS_TOKEN")),
-                              refresh_token = str(os.getenv("STRAVA_REFRESH_TOKEN")),
-                              token_expires = int(str(os.getenv("STRAVA_EXPIRES_AT"))))
+    client = create_client(access_token = str(os.getenv("STRAVA_ACCESS_TOKEN")),
+                           refresh_token = str(os.getenv("STRAVA_REFRESH_TOKEN")),
+                           token_expires = int(str(os.getenv("STRAVA_EXPIRES_AT"))))
 
     dashboard_data = get_dashboard_data(client)
     dashboard_data["release_label"] = get_release_label()

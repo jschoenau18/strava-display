@@ -22,10 +22,12 @@ run_dashboard() {
     # next strava-display-cycle.timer run) both to push the new release's
     # render onto the panel immediately and, as part of verification, to
     # exercise the actual GPIO push path.
+    #
+    # timeout: a release that hangs counts as broken, so the rollback runs.
     GPIOZERO_PIN_FACTORY=lgpio PYTHONPATH="$EPAPER_PYTHONPATH" \
-        flock -w 60 "$REPO_DIR/.dashboard.lock" "$REPO_DIR/.venv/bin/python" main.py \
+        timeout -k 10 300 flock -w 60 "$REPO_DIR/.dashboard.lock" "$REPO_DIR/.venv/bin/python" main.py \
         && GPIOZERO_PIN_FACTORY=lgpio PYTHONPATH="$EPAPER_PYTHONPATH" \
-        flock -w 60 "$REPO_DIR/.dashboard.lock" "$REPO_DIR/.venv/bin/python" display_cycle.py
+        timeout -k 10 180 flock -w 60 "$REPO_DIR/.dashboard.lock" "$REPO_DIR/.venv/bin/python" display_cycle.py
 }
 
 rollback_to() {
@@ -34,7 +36,7 @@ rollback_to() {
     git checkout "$tag" && .venv/bin/pip install -r requirements.txt
 }
 
-if ! git fetch --tags --prune origin; then
+if ! timeout -k 10 300 git fetch --tags --prune origin; then
     echo "git fetch failed, aborting." >&2
     exit 1
 fi

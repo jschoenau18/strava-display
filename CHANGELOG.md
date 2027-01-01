@@ -6,6 +6,35 @@ Versionierung nach [Semantic Versioning](https://semver.org/lang/de/).
 
 ## [Unreleased]
 
+### Geändert
+
+- Nur noch 4 statt 7 Strava-Anfragen pro Lauf: letzte Aktivitäten,
+  Wochendiagramm und Monatskalender teilen sich eine Abfrage. Bei 10 Minuten
+  Intervall lag der Pi vorher am Tageslimit von 1.000 Leseanfragen.
+- `deploy/strava-dashboard.timer` und `deploy/strava-display-cycle.timer`
+  liegen nicht mehr in Git, sondern werden nur noch von
+  `deploy/render-timers.sh` erzeugt. Eigene Intervalle blockieren dadurch
+  keine Auto-Updates mehr. Wurden die Dateien auf dem Pi schon verändert,
+  ist einmalig ein Handgriff nötig (siehe README, "Automatisches Deployment
+  neuer Releases").
+- Zeitlimits gegen hängende Läufe: 30 Sekunden pro Strava-Anfrage,
+  `TimeoutStartSec` in beiden Services (dafür die `.service`-Dateien neu nach
+  `/etc/systemd/system/` kopieren + `daemon-reload`) und `timeout` in
+  `deploy/update.sh`, damit auch ein hängendes Release zurückgerollt wird.
+
+### Behoben
+
+- Ein von Strava neu ausgegebenes Refresh-Token wird jetzt gespeichert.
+  Bisher ging es verloren, danach war eine neue Anmeldung nötig.
+- Nach dem Erneuern verwendet `main.py` sofort die neuen Tokens, statt im
+  selben Lauf ein zweites Mal zu erneuern.
+- Aktivitäten ohne Streams (z. B. manuell eingetragene) und Lücken in den
+  Leistungsdaten lassen `main.py` nicht mehr abstürzen.
+- `deploy/render-timers.sh` bricht nicht mehr ohne Meldung ab, wenn eine der
+  Intervall-Variablen in `.env` fehlt, sondern nutzt die Standardwerte.
+- Antwortet `git` beim Ermitteln des Versions-Labels zu langsam, erscheint
+  `v?.?.?`, statt dass `main.py` abstürzt.
+
 ## [1.3.0] - 2026-09-08
 
 ### Hinzugefügt

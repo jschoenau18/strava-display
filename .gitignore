@@ -7,3 +7,6 @@ output/
 *.log
 .DS_Store
 display/.DS_Store
+# von deploy/render-timers.sh aus den Vorlagen erzeugt
+deploy/strava-dashboard.timer
+deploy/strava-display-cycle.timer
