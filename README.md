@@ -132,7 +132,7 @@ sequenceDiagram
 
     M->>API: get_dashboard_data(client)
     API->>S: get_athlete / get_athlete_stats
-    API->>S: get_activities(limit=6)
+    API->>S: get_activities (eine gemeinsame Liste für alle Widgets)
     API->>S: get_activity_streams(latlng, altitude, time, watts)
     S-->>API: Athlet, YTD-Stats, letzte Aktivitäten, Streams
     API-->>M: dashboard_data (dict)
@@ -333,7 +333,7 @@ python3 --version
 
 ### Automatisches Update alle 10 Minuten + Seitenwechsel alle 2 Minuten
 
-Die Unit-Dateien in [`deploy/`](deploy/) richten zwei systemd-Timer ein (auch
+Die Unit-Dateien und Timer-Vorlagen in [`deploy/`](deploy/) richten zwei systemd-Timer ein (auch
 ohne aktive Login-Session, mit Logs über `journalctl`):
 
 - `strava-dashboard.timer` führt alle 10 Minuten `main.py` aus, das die
@@ -346,7 +346,8 @@ Beide Intervalle lassen sich über `.env` steuern (`STRAVA_UPDATE_INTERVAL_MIN`,
 Default `10`, und `STRAVA_DISPLAY_CYCLE_INTERVAL_MIN`, Default `2`). Da
 systemd-Timer ihr `OnUnitActiveSec` nicht selbst aus einer `.env` lesen
 können, werden die beiden `.timer`-Dateien aus Vorlagen
-(`deploy/*.timer.template`) generiert:
+(`deploy/*.timer.template`) generiert. Die erzeugten Dateien sind
+gitignored, das Skript muss also auch bei der Ersteinrichtung einmal laufen:
 
 ```sh
 deploy/render-timers.sh   # schreibt deploy/strava-dashboard.timer und
@@ -370,9 +371,10 @@ nach `/etc/systemd/system/` kopieren + `daemon-reload`.
    mitten in einem Schreibvorgang eine unvollständige Datei erwischen; bei
    zwei gleichzeitigen `display_cycle.py`-Läufen (z. B. Timer + manueller
    Test) verhindert der Lock zusätzlich `lgpio.error: 'GPIO busy''`.
-2. Alle vier Dateien nach `/etc/systemd/system/` kopieren:
+2. Timer erzeugen und alle vier Dateien nach `/etc/systemd/system/` kopieren:
 
     ```sh
+    deploy/render-timers.sh
     sudo cp deploy/strava-dashboard.service deploy/strava-dashboard.timer \
            deploy/strava-display-cycle.service deploy/strava-display-cycle.timer \
            /etc/systemd/system/
@@ -482,11 +484,22 @@ geklont, dann direkt weiter mit Schritt 2.
     ```
 
     Ändern sich in einem neuen Release die Unit-Dateien in `deploy/` selbst
-    (z. B. ein neues `strava-dashboard.timer`-Intervall), kopiert das
+    (z. B. `strava-dashboard.service` oder eine Timer-Vorlage), kopiert das
     Update-Skript diese bewusst **nicht** automatisch nach
     `/etc/systemd/system/` – das bleibt ein manueller Schritt wie in
     [Automatisches Update alle 10 Minuten + Seitenwechsel alle 2 Minuten](#automatisches-update-alle-10-minuten--seitenwechsel-alle-2-minuten)
     beschrieben, damit Systemd-Units nicht unbeaufsichtigt verändert werden.
+
+    **Einmalig beim Update von v1.3.0 oder älter:** Dort lagen die erzeugten
+    `.timer`-Dateien noch in Git. Wurden sie mit `render-timers.sh` verändert,
+    bricht das Update mit "local changes would be overwritten" ab. Dann die
+    Änderung im Checkout verwerfen und das Update erneut starten (die aktiven
+    Timer unter `/etc/systemd/system/` bleiben dabei unverändert):
+
+    ```sh
+    git checkout -- deploy/strava-dashboard.timer deploy/strava-display-cycle.timer
+    sudo systemctl start strava-update.service
+    ```
 
 ### Manuelle Git-Befehle auf dem Pi
 
@@ -612,7 +625,7 @@ Start (`if __name__ == "__main__"`):
 
 1. `.env` laden.
 2. Falls kein Token vorhanden: `api_setup()` (interaktiver OAuth-Flow).
-3. Falls Token abgelaufen: `refresh_api_access()`.
+3. Falls Token abgelaufen oder in den nächsten 10 Minuten fällig: `refresh_api_access()`.
 4. `get_dashboard_data(client)` aufrufen.
 5. `dashboard_data["release_label"] = get_release_label()` setzen (siehe [`backend/version.py`](#backendversionpy)).
 6. `total_pages` bestimmen: `TOTAL_PAGES` (siehe
@@ -667,11 +680,27 @@ plus `STRAVA_EXPIRES_AT` in die `.env`-Datei.
 #### `refresh_api_access(dotenv_path: str) -> None`
 
 Erneuert ein abgelaufenes Access-Token per Refresh-Token und aktualisiert
-`STRAVA_ACCESS_TOKEN` / `STRAVA_EXPIRES_AT` in der `.env`-Datei.
+`STRAVA_ACCESS_TOKEN` / `STRAVA_REFRESH_TOKEN` / `STRAVA_EXPIRES_AT` in der
+`.env`-Datei. Strava kann bei jeder Erneuerung auch ein neues Refresh-Token
+ausgeben, das alte ist dann ungültig.
 
 - **Parameter:** `dotenv_path` – Pfad zur `.env`-Datei.
 
-#### `get_recent_activities(client: stravalib.Client, n: int) -> list[dict]`
+#### `create_client(**kwargs) -> stravalib.Client`
+
+Erzeugt den `stravalib`-Client mit einem Zeitlimit von 30 Sekunden pro
+Anfrage, damit eine hängende Verbindung nicht den Lock und damit alle
+weiteren Läufe blockiert.
+
+#### `fetch_activities(client: stravalib.Client, n_recent: int, weeks: int = 6) -> list`
+
+Holt alle Aktivitäten, die das Dashboard braucht (die letzten `n_recent`,
+den Zeitraum des Wochendiagramms und den aktuellen Monat), neueste zuerst.
+Im Normalfall ist das **ein** API-Call; die folgenden Funktionen werten
+diese Liste nur noch aus. Ein Lauf kommt so auf 4 Strava-Anfragen, bei
+10 Minuten Intervall also rund 580 pro Tag (Standardlimit: 1.000 Leseanfragen).
+
+#### `get_recent_activities(activities: list, n: int) -> list[dict]`
 
 Liefert die letzten `n` Aktivitäten (neueste zuerst) als vereinfachte Dicts
 (`id`, `name`, `date`, `sport_type`, `distance_km`, `moving_time_min`,
@@ -688,8 +717,10 @@ Holt alle vom Dashboard benötigten Streams (`latlng`, `altitude`, `time`,
 das genau einmal für die letzte Aktivität auf und reicht das Ergebnis an
 `get_last_activity_route()` und `get_best_power_efforts()` weiter, statt dass
 jede Funktion ihre eigenen Streams (und die Aktivität selbst) separat abruft.
+Hat die Aktivität keine Streams (404, z. B. manuell eingetragen), ist das
+Ergebnis ein leeres Dict.
 
-#### `get_current_month_training_days(client: stravalib.Client) -> list[int]`
+#### `get_current_month_training_days(activities: list) -> list[int]`
 
 Liefert die Tage (1–31) des aktuellen Kalendermonats, an denen mindestens
 eine Aktivität (beliebiger Sportart) stattfand – die Grundlage für die
@@ -702,14 +733,10 @@ Liefert den GPS-Track als Liste von `(lat, lon, elevation_m)`-Punkten aus den
 `latlng`-/`altitude`-Streams (siehe `get_activity_streams()`). `elevation_m`
 ist `None`, wenn für den Punkt keine Höhendaten vorliegen (z. B. Indoor-Aktivität).
 
-#### `get_ytd_stats(client: stravalib.Client) -> dict`
+#### `get_ytd_stats(client: stravalib.Client, athlete_id: int) -> dict`
 
 Aggregiert die Year-to-Date-Summen über Rad/Lauf/Schwimmen zu einem einzigen
 Dict: `distance_km`, `moving_time_min`, `elevation_gain_m`, `activity_count`.
-
-#### `get_athlete_name(client: stravalib.Client) -> str`
-
-Liefert den Vornamen des verbundenen Athleten (leerer String, falls nicht gesetzt).
 
 #### `get_best_power_efforts(streams: dict, durations_min: tuple[int, ...] = (60, 20, 5)) -> dict`
 
@@ -760,7 +787,7 @@ Races zwischen einem manuellen Testlauf und dem laufenden systemd-Timer.
 Liefert den Namen des aktuell ausgecheckten Releases fürs Versions-Label
 unten links im Dashboard: der neueste Git-Tag (`git describe --tags
 --abbrev=0`), z. B. `"v0.2.0"`. Läuft `main.py` außerhalb eines
-Git-Checkouts oder gibt es gar keine Tags, ist das Ergebnis `"v?.?.?"`.
+Git-Checkouts, gibt es gar keine Tags oder antwortet Git nicht rechtzeitig, ist das Ergebnis `"v?.?.?"`.
 Siehe [Automatisches Deployment neuer Releases](#automatisches-deployment-neuer-releases)
 für den Hintergrund zu den Release-Tags.
 

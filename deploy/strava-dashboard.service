@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=5min
 User=jschoenau
 WorkingDirectory=/home/jschoenau/strava-api-display
 StandardOutput=append:/home/jschoenau/strava-api-display/strava-display.log

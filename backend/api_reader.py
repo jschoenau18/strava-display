@@ -1,8 +1,38 @@
+import requests
 import stravalib
+from stravalib.exc import ObjectNotFound
 from dotenv import set_key
 import os
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from backend.weather import get_weather
+
+REQUEST_TIMEOUT_S = 30
+WEEKLY_CHART_WEEKS = 6
+ACTIVITIES_PER_PAGE = 50
+
+
+class _TimeoutSession(requests.Session):
+
+    """
+    requests (and therefore stravalib) waits forever by default. A hanging
+    connection would keep .dashboard.lock held and block every later run.
+    """
+
+    def request(self, *args, **kwargs):
+
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = REQUEST_TIMEOUT_S
+
+        return super().request(*args, **kwargs)
+
+
+def create_client(**kwargs) -> stravalib.Client:
+
+    """
+    Returns a stravalib client whose requests time out after REQUEST_TIMEOUT_S.
+    """
+
+    return stravalib.Client(requests_session = _TimeoutSession(), **kwargs)
 
 
 def api_setup(dotenv_path : str) -> None:
@@ -13,7 +43,7 @@ def api_setup(dotenv_path : str) -> None:
 
     client_id = int(str(os.getenv(key = "STRAVA_CLIENT_ID")))
     client_secret = str(os.getenv(key = "STRAVA_CLIENT_SECRET"))
-    client = stravalib.Client()
+    client = create_client()
     auth_url : str = client.authorization_url(client_id = client_id,
                                         redirect_uri = "http://localhost:8000",
                                         scope = ['profile:read_all', 'activity:read_all'])
@@ -51,7 +81,7 @@ def api_setup(dotenv_path : str) -> None:
 
 def refresh_api_access(dotenv_path : str):
 
-    client = stravalib.Client()
+    client = create_client()
     client_id = int(str(os.getenv("STRAVA_CLIENT_ID")))
     client_secret = str(os.getenv("STRAVA_CLIENT_SECRET"))
     refresh_token = str(os.getenv("STRAVA_REFRESH_TOKEN"))
@@ -62,6 +92,13 @@ def refresh_api_access(dotenv_path : str):
     
     print("✅ Neues Token empfangen!")
 
+    # Strava may rotate the refresh token on every refresh, which invalidates
+    # the old one - losing the new one would require a fresh OAuth login.
+    new_refresh_token = token_response.get("refresh_token")
+    if new_refresh_token:
+        set_key(dotenv_path = dotenv_path,
+                    key_to_set = "STRAVA_REFRESH_TOKEN",
+                    value_to_set = new_refresh_token)
 
     set_key(dotenv_path = dotenv_path,
                 key_to_set = "STRAVA_ACCESS_TOKEN",
@@ -104,31 +141,61 @@ def _activity_to_dict(act) -> dict:
         "kudos_count": int(act.kudos_count or 0),
     }
 
-def get_recent_activities(client : stravalib.Client, n : int) -> list[dict]:
+def _first_chart_week(weeks : int) -> date:
+
+    today = datetime.now().date()
+
+    return today - timedelta(days = today.weekday()) - timedelta(weeks = weeks - 1)
+
+def fetch_activities(client : stravalib.Client, n_recent : int, weeks : int = WEEKLY_CHART_WEEKS) -> list:
+
+    """
+    Fetches, most recent first, every activity the dashboard needs: at least
+    the last n_recent ones plus everything in the weekly chart and the current
+    month. One shared list instead of a request per widget keeps the 10-minute
+    timer below Strava's daily read limit.
+    """
+
+    month_start = datetime.now().date().replace(day = 1)
+    # Strava sorts by UTC start time, the widgets group by local date. The
+    # extra day keeps that difference from cutting off activities.
+    cutoff = min(month_start, _first_chart_week(weeks)) - timedelta(days = 1)
+
+    iterator = client.get_activities()
+    iterator.per_page = ACTIVITIES_PER_PAGE
+
+    activities = []
+    for activity in iterator:
+        is_old = activity.start_date_local is not None and activity.start_date_local.date() < cutoff
+        if is_old and len(activities) >= n_recent:
+            break
+
+        activities.append(activity)
+
+    return activities
+
+def get_recent_activities(activities : list, n : int) -> list[dict]:
 
     """
     Returns a summary dict for each of the last n activities, most recent first.
     """
 
-    return [_activity_to_dict(act) for act in client.get_activities(limit = n)]
+    return [_activity_to_dict(act) for act in activities[:n]]
 
-def get_weekly_cycling_distance(client : stravalib.Client, weeks : int = 6) -> list[dict]:
+def get_weekly_cycling_distance(activities : list, weeks : int = WEEKLY_CHART_WEEKS) -> list[dict]:
 
     """
     Returns cycling distance grouped by Monday-to-Sunday week, oldest first.
     """
 
-    today = datetime.now().date()
-    current_week = today - timedelta(days = today.weekday())
-    first_week = current_week - timedelta(weeks = weeks - 1)
+    first_week = _first_chart_week(weeks)
     distances = {first_week + timedelta(weeks = i): 0.0 for i in range(weeks)}
-    after = datetime.combine(first_week, datetime.min.time())
     cycling_sports = {
         "Ride", "VirtualRide", "GravelRide", "MountainBikeRide",
         "EMountainBikeRide", "EBikeRide", "Velomobile", "Handcycle",
     }
 
-    for activity in client.get_activities(after = after):
+    for activity in activities:
         sport_type = getattr(activity.sport_type, "root", str(activity.sport_type))
         if activity.start_date_local is None or sport_type not in cycling_sports:
             continue
@@ -142,7 +209,7 @@ def get_weekly_cycling_distance(client : stravalib.Client, weeks : int = 6) -> l
         for week, distance in distances.items()
     ]
 
-def get_current_month_training_days(client : stravalib.Client) -> list[int]:
+def get_current_month_training_days(activities : list) -> list[int]:
 
     """
     Returns the day-of-month (1-31) of every day this month that has at
@@ -151,11 +218,9 @@ def get_current_month_training_days(client : stravalib.Client) -> list[int]:
     """
 
     today = datetime.now().date()
-    month_start = today.replace(day = 1)
-    after = datetime.combine(month_start, datetime.min.time())
 
     days = set()
-    for activity in client.get_activities(after = after):
+    for activity in activities:
         if activity.start_date_local is None:
             continue
 
@@ -187,13 +252,13 @@ def get_last_activity_route(streams : dict) -> list[tuple[float, float, float | 
         for i, (lat, lon) in enumerate(latlng_stream.data)
     ]
 
-def get_ytd_stats(client : stravalib.Client) -> dict:
+def get_ytd_stats(client : stravalib.Client, athlete_id : int) -> dict:
 
     """
     Returns year-to-date totals across rides, runs and swims combined.
     """
 
-    stats = client.get_athlete_stats()
+    stats = client.get_athlete_stats(athlete_id)
     totals = [stats.ytd_ride_totals, stats.ytd_run_totals, stats.ytd_swim_totals]
 
     distance_km = 0.0
@@ -225,22 +290,27 @@ def get_ytd_stats(client : stravalib.Client) -> dict:
         "activity_count": activity_count,
     }
 
-def get_athlete_name(client : stravalib.Client) -> str:
-
-    athlete = client.get_athlete()
-
-    return athlete.firstname or ""
-
 def get_activity_streams(client : stravalib.Client, activity_id : int) -> dict:
 
     """
     Fetches every stream the dashboard needs (GPS track, altitude,
     time, power) for one activity in a single API call, so callers
     like get_last_activity_route() and get_best_power_efforts() don't
-    each make their own round trip for the same activity.
+    each make their own round trip for the same activity. Returns an empty
+    dict for activities without streams: Strava answers with a 404 for
+    manually entered ones.
     """
 
-    return client.get_activity_streams(activity_id, types = ["latlng", "altitude", "time", "watts"])
+    try:
+        return client.get_activity_streams(activity_id, types = ["latlng", "altitude", "time", "watts"])
+    except ObjectNotFound:
+        print(f"ℹ️ Keine Streams für Aktivität {activity_id} vorhanden.")
+        return {}
+
+def _watts_without_gaps(watts : list) -> list[float]:
+
+    # Power meter dropouts arrive as None, count them as 0 W.
+    return [float(watt) if watt is not None else 0.0 for watt in watts]
 
 def _best_avg_power(times : list[float], watts : list[float], window_seconds : int) -> float | None:
 
@@ -289,8 +359,10 @@ def get_best_power_efforts(streams : dict, durations_min : tuple[int, ...] = (60
     if time_stream is None or watts_stream is None:
         return {d: None for d in durations_min}
 
+    watts = _watts_without_gaps(watts_stream.data)
+
     return {
-        d: round(best_avg) if (best_avg := _best_avg_power(time_stream.data, watts_stream.data, d * 60)) is not None else None
+        d: round(best_avg) if (best_avg := _best_avg_power(time_stream.data, watts, d * 60)) is not None else None
         for d in durations_min
     }
 
@@ -318,7 +390,7 @@ def get_power_metrics(streams : dict, average_power : int | float | None) -> dic
         }
 
     times = times[:sample_count]
-    watts = [float(watt) for watt in watts[:sample_count]]
+    watts = _watts_without_gaps(watts[:sample_count])
     rolling_sum = 0.0
     left = 0
     rolling_fourths = []
@@ -346,19 +418,21 @@ def get_dashboard_data(client : stravalib.Client, n_recent : int = 6) -> dict:
     Pulls and calculates everything the display needs in one call.
     """
 
-    recent_activities = get_recent_activities(client, n_recent)
+    activities = fetch_activities(client, n_recent)
+    athlete = client.get_athlete()
+    recent_activities = get_recent_activities(activities, n_recent)
     last_activity = recent_activities[0] if recent_activities else None
 
     streams = get_activity_streams(client, last_activity["id"]) if last_activity else {}
     last_activity_route = get_last_activity_route(streams)
 
     return {
-        "athlete_name": get_athlete_name(client),
-        "ytd": get_ytd_stats(client),
+        "athlete_name": athlete.firstname or "",
+        "ytd": get_ytd_stats(client, athlete.id),
         "last_activity": last_activity,
         "recent_activities": recent_activities,
-        "weekly_cycling_distance": get_weekly_cycling_distance(client),
-        "training_days_this_month": get_current_month_training_days(client),
+        "weekly_cycling_distance": get_weekly_cycling_distance(activities),
+        "training_days_this_month": get_current_month_training_days(activities),
         "last_activity_route": last_activity_route,
         "best_power_efforts": get_best_power_efforts(streams),
         "power_metrics": get_power_metrics(streams, last_activity.get("average_watts") if last_activity else None),
